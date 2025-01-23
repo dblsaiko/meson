@@ -26,6 +26,7 @@ from .. import mesonlib
 from .. import mlog
 from .. import compilers
 from ..compilers import detect
+from ..compilers.mixins.clang import ClangCompiler
 from ..mesonlib import (
     as_posix, File, MachineChoice, MesonException, MesonBugException, OrderedSet,
     ExecutableSerialisation, FileMode, InstallScriptFailure,
@@ -369,21 +370,29 @@ class Backend:
         return compiler.get_include_args(curdir, False)
 
     def get_target_filename_for_linking(self, target: build.AnyTargetProto) -> T.Optional[str]:
+        if isinstance(target, (build.BuildTarget, build.CustomTarget, build.CustomTargetIndex)):
+            target_filename = target.get_filename()
+
+            if isinstance(target, build.BundleTargetBase):
+                # TODO: what's the difference linking a framework like this vs. the bespoke framework arg on macOS's ld?
+                # (this also has the advantage of working on other platforms!)
+                target_filename = os.path.join(target_filename, target.get_bundle_info().get_executable_path())
+
         # On some platforms (msvc for instance), the file that is used for
         # dynamic linking is not the same as the dynamic library itself. This
         # file is called an import library, and we want to link against that.
         # On all other platforms, we link to the library directly.
         if isinstance(target, build.SharedLibrary):
-            link_lib = target.get_import_filename() or target.get_filename()
+            link_lib = target.get_import_filename() or target_filename
             # In AIX, if we archive .so, the blibpath must link to archived shared library otherwise to the .so file.
             link_lib = self.get_aix_so_archive_name(target, link_lib) or link_lib
             return as_posix(self.get_target_dir(target), link_lib)
         elif isinstance(target, build.StaticLibrary):
-            return as_posix(self.get_target_dir(target), target.get_filename())
+            return as_posix(self.get_target_dir(target), target_filename)
         elif isinstance(target, (build.CustomTarget, build.CustomTargetIndex)):
             if not target.is_linkable_target():
                 raise MesonException(f'Tried to link against custom target "{target.name}", which is not linkable.')
-            return as_posix(self.get_target_dir(target), target.get_filename())
+            return as_posix(self.get_target_dir(target), target_filename)
         elif isinstance(target, build.Executable):
             if target.import_filename:
                 return as_posix(self.get_target_dir(target), target.get_import_filename())
@@ -1156,11 +1165,17 @@ class Backend:
                             break
                         commands += ['--target-glib', f'{glib_version[0]}.{glib_version[1]}']
 
-        # Fortran requires extra include directives.
-        if compiler.language == 'fortran':
-            for lt in chain(target.link_targets, target.link_whole_targets):
+        for lt in chain(target.link_targets, target.link_whole_targets):
+            # Fortran requires extra include directives.
+            if compiler.language == 'fortran':
                 priv_dir = self.get_target_private_dir(lt)
                 commands += compiler.get_include_args(priv_dir, False)
+
+            # Add linked frameworks to include path
+            if isinstance(lt, build.FrameworkBundle):
+                # TODO: Handle this in the compiler class?
+                assert isinstance(compiler, ClangCompiler), 'Linking against frameworks requires clang'
+                commands += [f'-F{self.get_target_dir(lt)}', '-framework', lt.get_basename()]
         return commands
 
     def build_target_link_arguments(self, compiler: Compiler, deps: T.Iterable[build.BuildTargetProto]) -> T.List[str]:
